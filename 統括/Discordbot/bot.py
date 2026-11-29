@@ -257,6 +257,19 @@ def post_view(name: str) -> discord.ui.View:
     return v
 
 
+def caption_message(cap: str) -> dict:
+    """TikTokに貼る投稿文を Discord へ送る時の ch.send の引数。
+
+    ``` で囲まない素の文で送る（スマホで長押しコピーすると ``` まで付いてきて
+    いたため。issue #34）。そのぶんコードブロックが黙って止めていたものを
+    自分で止める: 文中の @everyone などで通知が飛ばないようメンションは全部切り、
+    URL が入っても下にプレビューカードが付かないよう埋め込みも切る。
+    """
+    return {"content": cap,
+            "allowed_mentions": discord.AllowedMentions.none(),
+            "suppress_embeds": True}
+
+
 # --- メンション --------------------------------------------------------------
 def mention() -> str:
     """名指し用の `<@id> `。相手が分からなければ空文字（＝ただの通知）。
@@ -746,14 +759,11 @@ async def _do_post_inner(ch: discord.abc.Messageable, name: str, where: str, slo
         await send(ch, "\n".join(out))
 
         # 投稿文は**単独のメッセージ**で、飾りなしの素の文で送る。まわりの説明が
-        # 一緒にコピーされないようにするため。コードブロック（```）に入れていた頃は
-        # スマホで長押しコピーすると ``` まで付いてきて、貼るたびに消す手間があった
-        # （issue #34）。キャプションは【…】始まりの1行なので、素で送っても見出しや
-        # 太字には化けない。
+        # 一緒にコピーされないようにするため（``` で囲まない理由は caption_message）。
         if tiktok_manual:
             cap = runner.tiktok_caption(name)
             if cap:
-                await ch.send(cap)
+                await ch.send(**caption_message(cap))
                 # 5_分析 はこの行のキャプションで実測と回を突合する。手動投稿でも
                 # 残しておかないと、新しい回が 実績.tsv に載らなくなる。
                 await asyncio.to_thread(runner.log_manual_tiktok, name, cap)

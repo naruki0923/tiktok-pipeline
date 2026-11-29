@@ -4,11 +4,14 @@
   ・貼る投稿文をそのまま1行で取り出せること
   ・post_log.csv が途切れないこと（5_分析 がキャプションで回を突合するため）
 """
+import asyncio
 import csv
 import tempfile
 from pathlib import Path
 from unittest import TestCase, main
+from unittest.mock import AsyncMock, patch
 
+import bot
 import config
 import runner
 
@@ -98,6 +101,40 @@ class ManualPostLogTest(TestCase):
         Path(self._tmp.name, "ファイル.txt").write_text("じゃまもの", encoding="utf-8")
 
         self.assertFalse(runner.log_manual_tiktok("本番_072", CAP))
+
+
+class CaptionMessageTest(TestCase):
+    """Discord へ送る投稿文の形（issue #34）。"""
+
+    def test_sent_as_plain_text_without_code_fence(self) -> None:
+        """``` で囲むと長押しコピーで記号まで付いてくるので、素の文のまま送る。"""
+        self.assertEqual(CAP, bot.caption_message(CAP)["content"])
+
+    def test_mentions_and_link_previews_are_off(self) -> None:
+        """コードブロックが止めていた通知とリンクカードを、素の文でも止める。"""
+        msg = bot.caption_message("@everyone https://example.com " + CAP)
+        mentions = msg["allowed_mentions"]
+        self.assertFalse(mentions.everyone)
+        self.assertFalse(mentions.users)
+        self.assertFalse(mentions.roles)
+        self.assertTrue(msg["suppress_embeds"])
+
+    def test_post_command_sends_the_caption_without_fence(self) -> None:
+        """`投稿`（TikTokは手動）で、投稿文が単独の素のメッセージとして届く。"""
+        ch = AsyncMock()
+        with patch.object(bot, "refuse_off_target", AsyncMock(return_value=False)), \
+                patch.object(bot, "send", AsyncMock()), \
+                patch.object(bot, "thread_for", AsyncMock(return_value=None)), \
+                patch.object(runner, "tiktok_caption", return_value=CAP), \
+                patch.object(runner, "tiktok_handed_on", return_value=""), \
+                patch.object(runner, "log_manual_tiktok") as log:
+            asyncio.run(bot._do_post_inner(ch, "本番_072", "tiktok", "am"))
+
+        sent = [c.kwargs.get("content", c.args[0] if c.args else "")
+                for c in ch.send.call_args_list]
+        self.assertIn(CAP, sent)
+        self.assertFalse(any("```" in t for t in sent))
+        log.assert_called_once_with("本番_072", CAP)
 
 
 if __name__ == "__main__":
