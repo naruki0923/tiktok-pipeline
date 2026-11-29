@@ -745,12 +745,15 @@ async def _do_post_inner(ch: discord.abc.Messageable, name: str, where: str, slo
             out.append("※ Macの前に居られない時は `おまかせ投稿` と送れば確定まで自動で押します")
         await send(ch, "\n".join(out))
 
-        # 投稿文は**単独のメッセージ**でコードブロックに入れる。まわりの説明が
-        # 一緒にコピーされないようにするため（コピーボタン／長押しでそのまま取れる）。
+        # 投稿文は**単独のメッセージ**で、飾りなしの素の文で送る。まわりの説明が
+        # 一緒にコピーされないようにするため。コードブロック（```）に入れていた頃は
+        # スマホで長押しコピーすると ``` まで付いてきて、貼るたびに消す手間があった
+        # （issue #34）。キャプションは【…】始まりの1行なので、素で送っても見出しや
+        # 太字には化けない。
         if tiktok_manual:
             cap = runner.tiktok_caption(name)
             if cap:
-                await ch.send(f"```\n{cap}\n```")
+                await ch.send(cap)
                 # 5_分析 はこの行のキャプションで実測と回を突合する。手動投稿でも
                 # 残しておかないと、新しい回が 実績.tsv に載らなくなる。
                 await asyncio.to_thread(runner.log_manual_tiktok, name, cap)

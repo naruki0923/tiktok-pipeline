@@ -38,7 +38,7 @@ class TiktokCaptionTest(TestCase):
         self.assertEqual(CAP, runner.tiktok_caption("本番_072"))
 
     def test_collapses_newlines_into_one_line(self) -> None:
-        """コードブロックに入れるので改行は潰す。まるごとコピーして貼れる形にする。"""
+        """改行は潰して1行にする。長押し1回でまるごとコピーして貼れる形にする。"""
         (self.dir / "本番_072_TikTok.txt").write_text("タイトル\n#退職  #住民税\n",
                                                       encoding="utf-8")
 
