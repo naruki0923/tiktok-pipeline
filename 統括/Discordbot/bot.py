@@ -93,7 +93,7 @@ HELP = HELP.replace("{purge_line}", (
     "台本は残るので `035 作って` で作り直せる\n") if config.PURGE_DAYS > 0 else "")
 HELP = HELP.replace("{login_line}", (
     f"・台本づくりのAI（claude CLI）のログインを**{config.LLM_CHECK_HOURS:g}時間おきに確かめ**、"
-    "切れていたらすぐ知らせる。`ログイン確認` … 今すぐ確かめる\n")
+    "切れていたらすぐ知らせる（切れている朝は自動生成を飛ばす）。`ログイン確認` … 今すぐ確かめる\n")
     if config.LLM_CHECK_HOURS > 0 else "・`ログイン確認` … 台本づくりのAI（claude CLI）が答えるか確かめる\n")
 
 
@@ -1075,6 +1075,9 @@ async def refuse_missing(ch: discord.abc.Messageable, name: str | None) -> bool:
 
 
 _llm_task: asyncio.Task | None = None    # 走っているログイン確認（同時に2本走らせない）
+# 確認そのものが例外で落ちた時刻。state に結果が残らないので、これが無いと
+# 30秒ごとに claude を呼び直してしまう。落ちたら RETRY_AFTER あけて出直す。
+_llm_crashed_at: datetime | None = None
 
 
 async def check_llm(reply: discord.abc.Messageable | None = None) -> None:
@@ -1092,14 +1095,34 @@ async def check_llm(reply: discord.abc.Messageable | None = None) -> None:
     text = llm_watch.message(kind, detail, mention() if kind in ("alert", "remind") else "",
                              a["time"] if a["enabled"] else "")
     if reply is not None and not text:
-        text = (f"✅ claude CLI は答えました（{detail}）" if ok else
-                f"⚠️ claude CLI から答えが返りませんでした。15分後にもう一度確かめます\n"
-                f"```\n{detail[:400]}\n```")
+        text = llm_watch.reply(ok, detail)
     target = reply if reply is not None else _channel()
     if text and target:
         await send(target, text)
     elif text:
         print("[llm] 通知先チャンネル未登録のため送れません")
+
+
+async def check_llm_now(ch: discord.abc.Messageable) -> None:
+    """`ログイン確認`。裏の定期確認が走っていればそれを待ってその結果を返す。
+
+    並べて走らせると、両方の失敗を「2回続けて」と数えてしまうため1本に絞る。
+    """
+    global _llm_task
+    if _llm_task is not None and not _llm_task.done():
+        before = runner.load_state().get("llm_watch", {}).get("checked_at")
+        await asyncio.wait({_llm_task})
+        st = runner.load_state().get("llm_watch", {})
+        if st.get("checked_at") != before:      # 待った確認が結果を残した時だけそれを返す
+            await send(ch, llm_watch.reply(bool(st.get("ok")), st.get("detail", "")))
+            return
+        if _llm_task is not None and not _llm_task.done():   # 待つ間に次が始まっていた
+            await asyncio.wait({_llm_task})
+            st = runner.load_state().get("llm_watch", {})
+            await send(ch, llm_watch.reply(bool(st.get("ok")), st.get("detail", "")))
+            return
+    _llm_task = asyncio.create_task(check_llm(reply=ch))
+    await _llm_task
 
 
 async def llm_watch_tick(now: datetime) -> None:
@@ -1112,6 +1135,8 @@ async def llm_watch_tick(now: datetime) -> None:
         return
     if _llm_task is not None and not _llm_task.done():
         return
+    if _llm_crashed_at is not None and now - _llm_crashed_at < llm_watch.RETRY_AFTER:
+        return
     st = runner.load_state().get("llm_watch", {})
     if not llm_watch.is_due(st, now, timedelta(hours=config.LLM_CHECK_HOURS)):
         return
@@ -1120,10 +1145,29 @@ async def llm_watch_tick(now: datetime) -> None:
 
 async def _check_llm_quietly() -> None:
     """裏で走らせる版。ここで落ちても時計を巻き込まない。"""
+    global _llm_crashed_at
     try:
         await check_llm()
+        _llm_crashed_at = None
     except Exception:  # noqa: BLE001
+        _llm_crashed_at = datetime.now()
         print(f"[llm] ログイン確認でエラー: {traceback.format_exc()}")
+
+
+async def llm_still_broken() -> bool:
+    """自動生成の前に。ログイン切れと分かっている時だけ、もう一度確かめてから答える。
+
+    切れているのに作り始めると、台本の手前で落ちて Codex の救援と作り直しを
+    3回空振りする（2026-12-04）。ただし最後に確かめた後（最大15分前）に
+    ログインし直しているかもしれないので、記録だけで決めずに1回聞き直す。
+    """
+    global _llm_task
+    if not llm_watch.is_broken(runner.load_state().get("llm_watch", {})):
+        return False
+    if _llm_task is None or _llm_task.done():
+        _llm_task = asyncio.create_task(_check_llm_quietly())
+    await asyncio.wait({_llm_task})
+    return llm_watch.is_broken(runner.load_state().get("llm_watch", {}))
 
 
 @tasks.loop(seconds=30)
@@ -1154,6 +1198,10 @@ async def clock() -> None:
         print("[auto] 通知先チャンネル未登録のため発火スキップ")
         return
     _save_auto(last_fired=now.strftime("%Y-%m-%d"))
+    if await llm_still_broken():
+        await send(ch, llm_watch.skip_message(runner.load_state().get("llm_watch", {}),
+                                              a["time"], mention()))
+        return
     # 見出しはチャンネルに残り、そこにスレッドがぶら下がる（毎朝1行ずつ積まれる）
     delay = "" if late < 120 else f"（定刻{a['time']}に寝てたので今から）"
     await do_make(ch, "auto",
@@ -1236,10 +1284,11 @@ async def on_message(msg: discord.Message) -> None:
     ch = msg.channel
 
     # 分析用チャンネルで扱うのは CSV・分析・週次の設定・ヘルプだけ。生成や投稿はここでは受けない
-    if _is_analysis(ch) and not any(k in text for k in
+    if _is_analysis(ch) and not llm_watch.is_command(text) and not any(k in text for k in
                                     ("分析", "レビュー", "週次", "毎週", "ヘルプ", "help", "使い方", "状態")):
         await ch.send("ここは分析用です。動画を作る・投稿するのは元のチャンネルで言ってね。"
-                      "ここでできるのは: Content.csv を投げる / `分析` / `週次` / `毎週日曜22時` / `週次オフ`")
+                      "ここでできるのは: Content.csv を投げる / `分析` / `週次` / `毎週日曜22時` / `週次オフ`"
+                      " / `ログイン確認`")
         return
 
     post_kw = any(k in text for k in ("投稿", "アップ", "出す", "出して"))
@@ -1305,9 +1354,9 @@ async def on_message(msg: discord.Message) -> None:
         return
     # claude CLI のログインを今すぐ確かめる（ログインし直した後の確認にも）。
     # 「確認」は `見せて` の別名でもあるので、それより前で拾う
-    if "ログイン" in text and not post_kw:
+    if llm_watch.is_command(text):
         await ch.send("🔑 claude CLI に1回質問して確かめます（数秒〜1分）")
-        await check_llm(reply=ch)
+        await check_llm_now(ch)
         return
     if "状態" in text:
         await ch.send(auto_status() + "\n" + weekly_status())
