@@ -101,6 +101,11 @@ STATE = BOT_DIR / "state.json"                          # 自動実行の状態�
 PURGE_DAYS = int(os.environ.get("PURGE_DAYS", "30"))
 PURGE_LOG = VIDEO_DIR / "削除ログ.csv"                 # 何をいつ消したか（`投稿 040` の案内にも使う）
 
+# --- claude CLI のログイン確認 ---
+# 台本づくりの claude CLI に、この時間おきに短い質問を1回投げて答えが返るか見る。
+# 切れていれば翌朝の自動生成を待たずにDiscordへ知らせる（issue #36・llm_watch.py）。0 で確かめない。
+LLM_CHECK_HOURS = float(os.environ.get("LLM_CHECK_HOURS", "3"))
+
 # Discordの添付上限に収める目標サイズ（無料枠10MBに対して余裕を持たせる）
 PREVIEW_MAX_MB = 8.0
 
