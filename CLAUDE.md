@@ -79,9 +79,10 @@ TikTokアフィリエイト用の動画を自動で作成し、自動で投稿�
   cd 1_リサーチ/scripts && ../../4_投稿/scripts/.venv/bin/python auto_research.py   # 候補JSON
   cd 2_台本生成/scripts && ./.venv/bin/python write_script.py --ref ../文字起こし/ref_027.txt
   ```
-  - **auto_research.py**: `/search/video?q=` のグリッドから動画URLを集め、**動画ページの埋め込みJSON
+  - **auto_research.py**: `/search/video?q=` のグリッド（**未ログインでは塞がれたので2026-12-13から
+    ハッシュタグ `/tag/<語>` に切り替わる**・issue #38）から動画URLを集め、**動画ページの埋め込みJSON
     （`__UNIVERSAL_DATA_FOR_REHYDRATION__`）から再生数・尺・投稿日・いいね・保存・フォロワー**を取り、
-    **黄金式(フォロワー×100＜再生)・実尺45〜180秒・30日再利用禁止**で絞って候補JSONを出す。
+    **黄金式(フォロワー×100＜再生)・実尺45〜180秒・30日再利用禁止・投稿1年以内**で絞って候補JSONを出す。
     手順の根拠は memory `research-tiktok-scrape-method`。
     - **数値取得はブラウザが本線・yt-dlpは保険**（2026-08-11に入れ替え）。TikTokは日によって
       **yt-dlpのリクエストにだけ**botチャレンジを返し、全URLが `Unexpected response from
