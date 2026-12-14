@@ -9,7 +9,8 @@
     ../../4_投稿/scripts/.venv/bin/python auto_research.py -o ../候補_20260803.json
 
 やること:
-  ① 検索      … /search/video?q=<語> のグリッドから動画URLを集める（未ログインでも見える）
+  ① 検索      … /search/video?q=<語> のグリッドから動画URLを集める。未ログインでは
+                塞がれたので（2026-12-13〜）語から作ったハッシュタグ /tag/<語> に切り替える
   ② 除外      … 採用履歴.tsv にある動画は30日間スキップ（再利用禁止ルール）
   ③ 実数取得  … 動画ページの埋め込みJSONから 再生数・尺・投稿日・いいね・コメント・保存・
                 フォロワー を取る（**ブラウザが本線・yt-dlpは保険**。理由は probe_page のコメント）
@@ -30,6 +31,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent          # 1_リサーチ/scripts
 ROOT = HERE.parent.parent                        # プロジェクトルート
@@ -95,6 +97,8 @@ MIN_RANKING_POOL = 12
 # Discord Bot 側の上限（2700秒）より十分手前で候補収集を切り上げ、取得済みの
 # 候補をJSONへ保存する。外部タイムアウトでプロセスごと殺されるのを避ける。
 DEFAULT_TIME_BUDGET = 2100
+# 動画ページがこの件数続けて開けなかったら実数取得を打ち切る（弾かれている印）
+MAX_PROBE_FAILS = 8
 YT_DLP_FALLBACK_TIMEOUT = 45
 
 
@@ -166,6 +170,7 @@ _GRID_JS = """
 (() => {
   const root = document.querySelector('#main-content-search_video')
             || document.querySelector('[data-e2e="search_video-item"]')?.closest('div[class]')
+            || document.querySelector('[data-e2e="challenge-item-list"]')
             || document;
   const out = {};
   root.querySelectorAll('a[href*="/video/"]').forEach(a => {
@@ -200,23 +205,93 @@ def interleave(items) -> list[dict]:
     return out
 
 
-def search_grid(page, keyword: str, wait: float = 4.0) -> list[dict]:
-    """検索の動画タブを開いてカードのURL・投稿者を集める。失敗したら空リスト。"""
-    url = f"https://www.tiktok.com/search/video?q={keyword}"
+# 検索画面が塞がれているか。動画カードが1枚も無く、ログイン用のモーダルか
+# パズル認証（CAPTCHA）が出ている時だけ True。待っても再読み込みしても開かないので
+# 再試行せずにタグページへ切り替える。CAPTCHAは解かない。
+_BLOCKED_JS = """
+(() => !document.querySelector('a[href*="/video/"]')
+       && !!document.querySelector('[data-e2e="login-modal"], [id*="captcha"], [class*="captcha"]'))()
+"""
+
+# 検索語をハッシュタグに直す時に捨てる語。ハッシュタグとしては広すぎるか、
+# 単独では退職と関係ない動画が並ぶもの（年齢は「#60歳」で趣味の動画が出る）。
+_TAG_STOPWORDS = {"申請", "条件", "方法", "退職後", "安くする", "知らないと損",
+                  "減免", "免除", "タイミング"}
+
+
+def tag_names(keyword: str) -> list[str]:
+    """検索語から、未ログインでも開けるハッシュタグページの候補を作る。
+
+    「退職後 国民健康保険 減免」→ ["国民健康保険"]。語が全部捨てられたら語をつないだもの。
+    """
+    words = keyword.split()
+    tags = [w.lstrip("#") for w in words
+            if w not in _TAG_STOPWORDS and not re.fullmatch(r"\d+歳", w) and len(w) >= 2]
+    return tags or ["".join(words)]
+
+
+def tag_url(tag: str) -> str:
+    return "https://www.tiktok.com/tag/" + quote(tag)
+
+
+def _load_cards(page, url: str, keyword: str, wait: float) -> list[dict] | None:
+    """url を開いてカードを集める。ログイン壁／CAPTCHAなら None（再試行しても無駄なので即返す）。"""
     for attempt in (1, 2):
         try:
-            page.goto(url, timeout=45_000)
+            page.goto(url, timeout=45_000, wait_until="domcontentloaded")
             page.wait_for_timeout(int(wait * 1000))
             items = page.evaluate(_GRID_JS)
             if items:
                 return items
-            # CAPTCHA／「Please wait」は解かずに、同じURLをもう一度叩けば通ることが多い
-            print(f"  … 「{keyword}」でカードが取れず。{attempt}回目、少し待って再試行")
-            page.wait_for_timeout(5_000)
+            if page.evaluate(_BLOCKED_JS):
+                return None
+            # 検索結果は後から描画されることがある。空のまま即座に再読み込みせず、
+            # 短時間だけ同じページを確認する。
+            for _ in range(2):
+                page.wait_for_timeout(2_000)
+                items = page.evaluate(_GRID_JS)
+                if items:
+                    return items
         except Exception as e:  # noqa: BLE001 - 1語の失敗で全体を止めない
             print(f"  ⚠ 検索失敗「{keyword}」: {str(e)[:120]}")
-            return []
+        if attempt == 1:
+            # CAPTCHA／一時的なHTTP2エラーは少し待って同じURLを再試行する。
+            print(f"  … 「{keyword}」でカードが取れず。再試行")
+            page.wait_for_timeout(5_000)
     return []
+
+
+def search_grid(page, keyword: str, wait: float = 4.0,
+                seen_tags: set[str] | None = None) -> list[dict]:
+    """検索の動画タブを開いてカードのURL・投稿者を集める。失敗したら空リスト。
+
+    **未ログインの検索は2026-12-13から塞がれた**。研究用プロファイルでは
+    「ログインして人気コンテンツを検索」だけが出てカード0枚、新しいプロファイルでは
+    パズル認証が出る。これで6語とも0件になり、2日続けて自動生成が止まった（issue #38）。
+    検索が塞がれている・空の時は、検索語から作ったハッシュタグのページ
+    （/tag/<語>。未ログインでも関連動画が50件ほど並ぶ）から集め直す。
+    /discover/<語> も開くが、中身は検索語と無関係の「おすすめ」一覧なので使わない。
+    研究用Chromeを業務アカウントでログインさせるのは方針上やらない（RESEARCH_PROFILE）。
+
+    seen_tags: 同じ実行の中で既に開いたタグ。別の検索語から同じタグになった時に開き直さない。
+    """
+    url = f"https://www.tiktok.com/search/video?q={quote(keyword)}"
+    items = _load_cards(page, url, keyword, wait)
+    if items:
+        return items
+    why = "塞がれている（ログイン壁／認証）" if items is None else "カード0件"
+    seen = seen_tags if seen_tags is not None else set()
+    tags = [t for t in tag_names(keyword) if t not in seen]
+    if not tags:
+        print(f"  … 「{keyword}」の検索は{why}。対応するタグは開き済み")
+        return []
+    print(f"  … 「{keyword}」の検索は{why}。タグ {' / '.join('#' + t for t in tags)} から集めます")
+    out: dict[str, dict] = {}
+    for t in tags:
+        seen.add(t)
+        for it in _load_cards(page, tag_url(t), keyword, wait) or []:
+            out.setdefault(it["url"], it)
+    return list(out.values())
 
 
 # --- ③ 実数を取る -----------------------------------------------------------
@@ -361,14 +436,19 @@ def main() -> None:
     ap.add_argument("--keywords", nargs="*", default=None,
                     help="検索語（既定は 検索語.json → DEFAULT_KEYWORDS の順）")
     ap.add_argument("--top", type=int, default=6, help="残す候補数")
-    ap.add_argument("--probe-limit", type=int, default=48,
-                    help="実数チェックにかける最大件数（条件通過が top×2 に達したら手前で止まる）")
+    # 上限なしだと、タグページ由来で候補が数百件になった日に動画ページを延々と叩き、
+    # 研究用プロファイルごと動画ページを弾かれるようになる（2026-12-14の検証で150件超で発生）。
+    # 48件で候補ゼロの日があった（2026-12-12）ので、元より少し広げた 72件にする。
+    ap.add_argument("--probe-limit", type=int, default=72,
+                    help="実数チェックにかける最大件数（条件通過が必要数に達したら手前で止まる）")
     ap.add_argument("--time-budget", type=int, default=DEFAULT_TIME_BUDGET,
                     help="処理全体の時間枠（秒）。到達時は取得済み候補を保存して終了")
     args = ap.parse_args()
 
     if args.time_budget <= 0:
         ap.error("--time-budget は1以上を指定してください")
+    if args.probe_limit <= 0:
+        ap.error("--probe-limit は1以上を指定してください")
     deadline = time.monotonic() + args.time_budget
 
     if not YT_DLP.exists():
@@ -394,11 +474,12 @@ def main() -> None:
                 p, profile_dir=RESEARCH_PROFILE, port=RESEARCH_PORT)
 
             # ① 検索
+            seen_tags: set[str] = set()
             for kw in keywords:
                 if time.monotonic() >= deadline:
                     print("⚠ 時間枠に達したため、残りの検索語を打ち切ります")
                     break
-                items = search_grid(page, kw)
+                items = search_grid(page, kw, seen_tags=seen_tags)
                 new = 0
                 for it in items:
                     k = video_key(it["url"])
@@ -425,19 +506,27 @@ def main() -> None:
             enough = max(args.top, MIN_RANKING_POOL)
             budget = min(len(cands), args.probe_limit)
             alive = []
+            fails = 0
             for i, c in enumerate(cands, 1):
                 if time.monotonic() >= deadline:
                     print(f"  ⚠ 時間枠に達したため{i - 1}件で打ち切り"
                           f"（条件通過{len(alive)}件）")
                     break
-                if len(alive) >= enough or i > args.probe_limit:
+                if len(alive) >= enough or i > budget:
                     print(f"  … {i - 1}件見て条件通過{len(alive)}件。ここで打ち切り"
                           f"（未チェック{len(cands) - i + 1}件）")
                     break
                 st = probe_page(page, c["url"]) or probe(c["url"])
                 if not st:
                     print(f"  [{i}/{budget}] DL不可 {c['author']}")
+                    fails += 1
+                    if fails >= MAX_PROBE_FAILS:
+                        # 続けて開けない＝TikTok側に弾かれている。叩き続けると長引くだけ
+                        print(f"  ⚠ 動画ページが{fails}件続けて開けないので打ち切り"
+                              f"（TikTok側の制限の可能性。条件通過{len(alive)}件）")
+                        break
                     continue
+                fails = 0
                 c.update(st)
                 if c["author"] in OWN_ACCOUNTS:
                     print(f"  [{i}/{budget}] 自分の動画なので除外 {c['author']}")
