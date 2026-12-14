@@ -110,6 +110,33 @@ class SearchGridTest(unittest.TestCase):
         self.assertEqual(again, [])
         self.assertEqual(page.goto.call_count, 3)  # 検索・#失業手当・検索
 
+    def test_tag_page_with_login_modal_still_waits_for_cards(self):
+        """タグページにもログイン用モーダルは出る。描画待ちの0枚で捨てない。"""
+        page = Mock()
+        page.evaluate.side_effect = [
+            [], True,  # 検索: 塞がれている
+            [], [{"url": "https://www.tiktok.com/@a/video/1", "author": "a"}],  # タグ: 2秒後に出る
+        ]
+
+        result = auto_research.search_grid(page, "失業手当", wait=0)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(page.goto.call_count, 2)
+
+    def test_failed_tag_can_be_tried_again_from_another_keyword(self):
+        page = Mock()
+        page.goto.side_effect = [None, RuntimeError("ERR"), RuntimeError("ERR"), None, None]
+        page.evaluate.side_effect = [[], True,  # 語1: 検索は塞がれ、タグは2回とも失敗
+                                     [], True,  # 語2: 検索は塞がれ
+                                     [{"url": "u1", "author": "a"}]]  # 語2: 同じタグが今度は開く
+        seen: set[str] = set()
+
+        self.assertEqual(auto_research.search_grid(page, "失業手当 申請", wait=0, seen_tags=seen), [])
+        again = auto_research.search_grid(page, "失業手当 条件", wait=0, seen_tags=seen)
+
+        self.assertEqual(len(again), 1)
+        self.assertEqual(seen, {"失業手当"})
+
     def test_search_cards_are_used_when_search_works(self):
         page = Mock()
         page.evaluate.return_value = [{"url": "https://www.tiktok.com/@a/video/1", "author": "a"}]
@@ -130,6 +157,67 @@ class TagNamesTest(unittest.TestCase):
 
     def test_falls_back_to_joined_phrase(self):
         self.assertEqual(auto_research.tag_names("申請 条件"), ["申請条件"])
+
+    def test_strips_hash_before_judging(self):
+        self.assertEqual(auto_research.tag_names("#税 #退職"), ["退職"])
+        self.assertEqual(auto_research.tag_names("#失業保険"), ["失業保険"])
+
+    def test_nothing_usable_gives_no_tag(self):
+        self.assertEqual(auto_research.tag_names(""), [])
+        self.assertEqual(auto_research.tag_names("#"), [])
+
+
+class ProbeCandidatesTest(unittest.TestCase):
+    """動画ページが続けて開けなければ打ち切る（弾かれている時に叩き続けない）。"""
+
+    @staticmethod
+    def _cands(n):
+        return [{"url": f"https://www.tiktok.com/@a{i}/video/{i}", "author": f"a{i}"}
+                for i in range(n)]
+
+    def _run(self, results, n=30):
+        import time as _t
+        with patch.object(auto_research, "probe_page", side_effect=results) as pp, \
+                patch.object(auto_research, "probe", return_value=None), \
+                patch.object(auto_research.time, "sleep"):
+            alive = auto_research.probe_candidates(
+                Mock(), self._cands(n), budget=n, enough=99, deadline=_t.monotonic() + 60)
+        return alive, pp.call_count
+
+    def test_stops_after_consecutive_failures(self):
+        alive, calls = self._run([None] * 30)
+        self.assertEqual(alive, [])
+        self.assertEqual(calls, auto_research.MAX_PROBE_FAILS)
+
+    def test_success_resets_the_failure_streak(self):
+        ok = {"views": 100_000, "duration": 60.0, "likes": 10, "comments": 1,
+              "author": "x", "title": "退職", "upload_date": ""}
+        n = auto_research.MAX_PROBE_FAILS
+        seq = [None] * (n - 1) + [dict(ok)] + [None] * (n - 1) + [dict(ok)] + [None] * n
+        alive, calls = self._run(seq, n=len(seq))
+        self.assertEqual(len(alive), 2)
+        self.assertEqual(calls, len(seq))
+
+    def test_drops_videos_older_than_a_year(self):
+        from datetime import date, timedelta
+        def st(days_ago):
+            d = (date.today() - timedelta(days=days_ago)).strftime("%Y%m%d")
+            return {"views": 100_000, "duration": 60.0, "likes": 10, "comments": 1,
+                    "author": "x", "title": "退職", "upload_date": d}
+        alive, _ = self._run([st(30), st(400), st(365)], n=3)
+        self.assertEqual(len(alive), 2)
+
+
+class TooOldTest(unittest.TestCase):
+    def test_boundary_and_unknown(self):
+        from datetime import date
+        today = date(2026, 12, 14)
+        self.assertFalse(auto_research.too_old("20251214", today))   # ちょうど365日
+        self.assertTrue(auto_research.too_old("20251213", today))    # 366日
+        self.assertFalse(auto_research.too_old("", today))           # 分からない時は外さない
+        self.assertFalse(auto_research.too_old(None, today))
+        self.assertFalse(auto_research.too_old("2025-12", today))
+        self.assertFalse(auto_research.too_old("20251399", today))   # 8桁でも不正な日付
 
 
 class SearchKeywordsTest(unittest.TestCase):

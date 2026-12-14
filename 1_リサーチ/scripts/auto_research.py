@@ -14,6 +14,7 @@
   ② 除外      … 採用履歴.tsv にある動画は30日間スキップ（再利用禁止ルール）
   ③ 実数取得  … 動画ページの埋め込みJSONから 再生数・尺・投稿日・いいね・コメント・保存・
                 フォロワー を取る（**ブラウザが本線・yt-dlpは保険**。理由は probe_page のコメント）
+                投稿から1年を超えた動画はここで外す（古い制度の事実を台本に載せないため）
   ④ フォロワー … ③で取れなかった時だけ /search/user?q=<アカウント> から補う
   ⑤ 採点      … 黄金式（フォロワー×100＜再生）と Eng率 で並べる
 
@@ -97,6 +98,11 @@ MIN_RANKING_POOL = 12
 # Discord Bot 側の上限（2700秒）より十分手前で候補収集を切り上げ、取得済みの
 # 候補をJSONへ保存する。外部タイムアウトでプロセスごと殺されるのを避ける。
 DEFAULT_TIME_BUDGET = 2100
+# 投稿からこの日数を超えた動画は参考にしない（2026-12-14 社長判断・issue #38）。
+# もしも型は「今の制度」の事実を参考動画の文字起こしからしか取らないので、制度改正前の
+# 古い動画を使うと古い事実が「今の制度」として載る。ハッシュタグのページは人気順で
+# 2023〜2024年の動画が多く混ざる（切り替え直後の試走で6件中3件）。
+MAX_AGE_DAYS = 365
 # 動画ページがこの件数続けて開けなかったら実数取得を打ち切る（弾かれている印）
 MAX_PROBE_FAILS = 8
 YT_DLP_FALLBACK_TIMEOUT = 45
@@ -222,20 +228,29 @@ _TAG_STOPWORDS = {"申請", "条件", "方法", "退職後", "安くする", "�
 def tag_names(keyword: str) -> list[str]:
     """検索語から、未ログインでも開けるハッシュタグページの候補を作る。
 
-    「退職後 国民健康保険 減免」→ ["国民健康保険"]。語が全部捨てられたら語をつないだもの。
+    「退職後 国民健康保険 減免」→ ["国民健康保険"]。語が全部捨てられたら語をつないだもの
+    （それも2文字未満なら空＝タグでは探さない）。
     """
-    words = keyword.split()
-    tags = [w.lstrip("#") for w in words
+    words = [w.lstrip("#") for w in keyword.split()]
+    words = [w for w in words if w]
+    tags = [w for w in words
             if w not in _TAG_STOPWORDS and not re.fullmatch(r"\d+歳", w) and len(w) >= 2]
-    return tags or ["".join(words)]
+    joined = "".join(words)
+    return tags or ([joined] if len(joined) >= 2 else [])
 
 
 def tag_url(tag: str) -> str:
     return "https://www.tiktok.com/tag/" + quote(tag)
 
 
-def _load_cards(page, url: str, keyword: str, wait: float) -> list[dict] | None:
-    """url を開いてカードを集める。ログイン壁／CAPTCHAなら None（再試行しても無駄なので即返す）。"""
+def _load_cards(page, url: str, keyword: str, wait: float,
+                stop_if_blocked: bool = False) -> list[dict] | None:
+    """url を開いてカードを集める。
+
+    stop_if_blocked: 検索ページ用。ログイン壁／CAPTCHAなら None を即返す（再試行しても無駄）。
+    タグページでは使わない。研究用プロファイルはタグページにも同じログイン用モーダルが
+    出るので、カードの描画が遅れた瞬間を「塞がれた」と誤判定してしまう。
+    """
     for attempt in (1, 2):
         try:
             page.goto(url, timeout=45_000, wait_until="domcontentloaded")
@@ -243,7 +258,7 @@ def _load_cards(page, url: str, keyword: str, wait: float) -> list[dict] | None:
             items = page.evaluate(_GRID_JS)
             if items:
                 return items
-            if page.evaluate(_BLOCKED_JS):
+            if stop_if_blocked and page.evaluate(_BLOCKED_JS):
                 return None
             # 検索結果は後から描画されることがある。空のまま即座に再読み込みせず、
             # 短時間だけ同じページを確認する。
@@ -276,20 +291,22 @@ def search_grid(page, keyword: str, wait: float = 4.0,
     seen_tags: 同じ実行の中で既に開いたタグ。別の検索語から同じタグになった時に開き直さない。
     """
     url = f"https://www.tiktok.com/search/video?q={quote(keyword)}"
-    items = _load_cards(page, url, keyword, wait)
+    items = _load_cards(page, url, keyword, wait, stop_if_blocked=True)
     if items:
         return items
     why = "塞がれている（ログイン壁／認証）" if items is None else "カード0件"
     seen = seen_tags if seen_tags is not None else set()
     tags = [t for t in tag_names(keyword) if t not in seen]
     if not tags:
-        print(f"  … 「{keyword}」の検索は{why}。対応するタグは開き済み")
+        print(f"  … 「{keyword}」の検索は{why}。対応するタグは開き済み（または作れない）")
         return []
     print(f"  … 「{keyword}」の検索は{why}。タグ {' / '.join('#' + t for t in tags)} から集めます")
     out: dict[str, dict] = {}
     for t in tags:
-        seen.add(t)
-        for it in _load_cards(page, tag_url(t), keyword, wait) or []:
+        got = _load_cards(page, tag_url(t), keyword, wait) or []
+        if got:  # 一時的に開けなかったタグは、別の語からもう一度試せるよう開き済みにしない
+            seen.add(t)
+        for it in got:
             out.setdefault(it["url"], it)
     return list(out.values())
 
@@ -354,6 +371,72 @@ def probe_page(page, url: str) -> dict | None:
         if attempt == 1:
             page.wait_for_timeout(4_000)   # 「Please wait」なら1回待てば通ることが多い
     return None
+
+
+def too_old(upload_date: str | None, today: date | None = None) -> bool:
+    """投稿日（YYYYMMDD）が MAX_AGE_DAYS より前なら True。日付が分からなければ False（判断しない）。"""
+    if not upload_date or not re.fullmatch(r"\d{8}", upload_date):
+        return False
+    try:
+        posted = datetime.strptime(upload_date, "%Y%m%d").date()
+    except ValueError:  # 8桁でも日付として不正（20251399 等）なら判断しない
+        return False
+    return ((today or date.today()) - posted).days > MAX_AGE_DAYS
+
+
+def probe_candidates(page, cands: list[dict], budget: int, enough: int,
+                     deadline: float) -> list[dict]:
+    """候補を先頭から実数チェックし、条件を通ったものを返す（c に実数を書き足す）。
+
+    動画ページが MAX_PROBE_FAILS 件続けて開けなければ打ち切る。TikTok側に弾かれている
+    時に叩き続けると、制限が長引くうえ時間枠を食い潰すため（2026-12-14の検証で発生）。
+    """
+    alive = []
+    fails = 0
+    for i, c in enumerate(cands, 1):
+        if time.monotonic() >= deadline:
+            print(f"  ⚠ 時間枠に達したため{i - 1}件で打ち切り"
+                  f"（条件通過{len(alive)}件）")
+            break
+        if len(alive) >= enough or i > budget:
+            print(f"  … {i - 1}件見て条件通過{len(alive)}件。ここで打ち切り"
+                  f"（未チェック{len(cands) - i + 1}件）")
+            break
+        st = probe_page(page, c["url"]) or probe(c["url"])
+        if not st:
+            print(f"  [{i}/{budget}] DL不可 {c['author']}")
+            fails += 1
+            if fails >= MAX_PROBE_FAILS:
+                # 続けて開けない＝TikTok側に弾かれている。叩き続けると長引くだけ
+                print(f"  ⚠ 動画ページが{fails}件続けて開けないので打ち切り"
+                      f"（TikTok側の制限の可能性。条件通過{len(alive)}件）")
+                break
+            continue
+        fails = 0
+        c.update(st)
+        if c["author"] in OWN_ACCOUNTS:
+            print(f"  [{i}/{budget}] 自分の動画なので除外 {c['author']}")
+            continue
+        # 65歳系は商材の対象外。台本化で落とすとLLMを1回無駄にするのでここで弾く
+        hit = off_target(c.get("title"))
+        if hit:
+            print(f"  [{i}/{budget}] 65歳系なので除外（{hit}） {c['author']}")
+            continue
+        if too_old(c.get("upload_date")):
+            print(f"  [{i}/{budget}] 古いので除外（{c['upload_date']}投稿） {c['author']}")
+            continue
+        if not c["views"] or c["views"] < MIN_VIEWS:
+            print(f"  [{i}/{budget}] 再生不足 {c['views'] or 0:,} {c['author']}")
+            continue
+        if not c["duration"] or not (MIN_DURATION <= c["duration"] <= MAX_DURATION):
+            print(f"  [{i}/{budget}] 尺が対象外 {c['duration']}s {c['author']}")
+            continue
+        c["eng_rate"] = (c["likes"] + c["comments"]) / c["views"]
+        alive.append(c)
+        print(f"  [{i}/{budget}] ✓ {c['views']:,}再生 {c['duration']:.0f}s {c['author']}")
+        time.sleep(1.0)
+
+    return alive
 
 
 _PRINT_FMT = ("%(view_count)s\t%(duration)s\t%(upload_date)s\t%(like_count)s"
@@ -505,47 +588,7 @@ def main() -> None:
             cands = interleave(found.values())
             enough = max(args.top, MIN_RANKING_POOL)
             budget = min(len(cands), args.probe_limit)
-            alive = []
-            fails = 0
-            for i, c in enumerate(cands, 1):
-                if time.monotonic() >= deadline:
-                    print(f"  ⚠ 時間枠に達したため{i - 1}件で打ち切り"
-                          f"（条件通過{len(alive)}件）")
-                    break
-                if len(alive) >= enough or i > budget:
-                    print(f"  … {i - 1}件見て条件通過{len(alive)}件。ここで打ち切り"
-                          f"（未チェック{len(cands) - i + 1}件）")
-                    break
-                st = probe_page(page, c["url"]) or probe(c["url"])
-                if not st:
-                    print(f"  [{i}/{budget}] DL不可 {c['author']}")
-                    fails += 1
-                    if fails >= MAX_PROBE_FAILS:
-                        # 続けて開けない＝TikTok側に弾かれている。叩き続けると長引くだけ
-                        print(f"  ⚠ 動画ページが{fails}件続けて開けないので打ち切り"
-                              f"（TikTok側の制限の可能性。条件通過{len(alive)}件）")
-                        break
-                    continue
-                fails = 0
-                c.update(st)
-                if c["author"] in OWN_ACCOUNTS:
-                    print(f"  [{i}/{budget}] 自分の動画なので除外 {c['author']}")
-                    continue
-                # 65歳系は商材の対象外。台本化で落とすとLLMを1回無駄にするのでここで弾く
-                hit = off_target(c.get("title"))
-                if hit:
-                    print(f"  [{i}/{budget}] 65歳系なので除外（{hit}） {c['author']}")
-                    continue
-                if not c["views"] or c["views"] < MIN_VIEWS:
-                    print(f"  [{i}/{budget}] 再生不足 {c['views'] or 0:,} {c['author']}")
-                    continue
-                if not c["duration"] or not (MIN_DURATION <= c["duration"] <= MAX_DURATION):
-                    print(f"  [{i}/{budget}] 尺が対象外 {c['duration']}s {c['author']}")
-                    continue
-                c["eng_rate"] = (c["likes"] + c["comments"]) / c["views"]
-                alive.append(c)
-                print(f"  [{i}/{budget}] ✓ {c['views']:,}再生 {c['duration']:.0f}s {c['author']}")
-                time.sleep(1.0)
+            alive = probe_candidates(page, cands, budget, enough, deadline)
 
             # ③ フォロワー（黄金式）。上位候補だけに絞って叩く。
             # 動画ページ由来なら既に入っているので、その時はユーザー検索を省く（2026-08-11）
